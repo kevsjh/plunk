@@ -10,6 +10,19 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
 
+  # Optional: alternative database backend.
+  # Enable with: docker compose -f docker/docker-compose.dev.yml --profile cockroachdb up -d
+  # Connect via: postgresql://root@localhost:26257/defaultdb?sslmode=disable
+  cockroach:
+    image: cockroachdb/cockroach:v24.2.0
+    profiles: [cockroachdb]
+    command: start-single-node --insecure --accept-sql-without-tls
+    ports:
+      - 26257:26257
+      - 8082:8080
+    volumes:
+      - cockroach_data:/cockroach/cockroach-data
+
   redis:
     image: redis
     command: redis-server --appendonly yes
@@ -34,3 +47,4 @@ volumes:
   redis_data:
   minio_data:
   postgres_data:
+  cockroach_data:

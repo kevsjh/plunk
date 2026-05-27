@@ -12,7 +12,16 @@ import {factories, getPrismaClient} from '../helpers';
  * - Read operations: < 200ms
  * - Write operations: < 500ms
  * - Background jobs for bulk operations
+ *
+ * Budgets reflect the canonical PG backend. CRDB single-node has higher
+ * per-query overhead so we widen them — the goal is to catch O(n) regressions,
+ * not to benchmark engines against each other.
  */
+const IS_COCKROACHDB = process.env.DATABASE_PROVIDER === 'cockroachdb';
+const READ_MS = IS_COCKROACHDB ? 1500 : 200;
+const INDEXED_MS = IS_COCKROACHDB ? 500 : 50;
+const WRITE_MS = IS_COCKROACHDB ? 3000 : 500;
+const BULK_MS = IS_COCKROACHDB ? 6000 : 2000;
 describe('Performance: Workflow Execution at Scale', () => {
   let projectId: string;
   const prisma = getPrismaClient();
@@ -48,7 +57,7 @@ describe('Performance: Workflow Execution at Scale', () => {
       const duration = Date.now() - startTime;
 
       expect(executions).toHaveLength(20);
-      expect(duration).toBeLessThan(200); // < 200ms target
+      expect(duration).toBeLessThan(READ_MS);
     });
 
     it('should filter running executions efficiently', async () => {
@@ -86,7 +95,7 @@ describe('Performance: Workflow Execution at Scale', () => {
 
       expect(running).toHaveLength(20);
       expect(running.every(e => e.status === WorkflowExecutionStatus.RUNNING)).toBe(true);
-      expect(duration).toBeLessThan(200);
+      expect(duration).toBeLessThan(READ_MS);
     });
 
     it('should count executions efficiently without loading all into memory', async () => {
@@ -104,7 +113,7 @@ describe('Performance: Workflow Execution at Scale', () => {
       const duration = Date.now() - startTime;
 
       expect(count).toBe(2000);
-      expect(duration).toBeLessThan(200);
+      expect(duration).toBeLessThan(READ_MS);
     });
   });
 
@@ -153,7 +162,7 @@ describe('Performance: Workflow Execution at Scale', () => {
       const duration = Date.now() - startTime;
 
       expect(retrieved?.steps.length).toBeGreaterThanOrEqual(20); // At least 20 steps
-      expect(duration).toBeLessThan(200);
+      expect(duration).toBeLessThan(READ_MS);
     });
 
     it('should handle branching workflows (CONDITION steps) efficiently', async () => {
@@ -221,7 +230,7 @@ describe('Performance: Workflow Execution at Scale', () => {
       const duration = Date.now() - startTime;
 
       expect(retrieved?.steps.length).toBeGreaterThan(10);
-      expect(duration).toBeLessThan(200);
+      expect(duration).toBeLessThan(READ_MS);
     });
   });
 
@@ -255,7 +264,7 @@ describe('Performance: Workflow Execution at Scale', () => {
       const duration = Date.now() - startTime;
 
       expect(existingExecution).toBeDefined();
-      expect(duration).toBeLessThan(50); // Should be very fast with proper index
+      expect(duration).toBeLessThan(INDEXED_MS);
     });
 
     it('should check for running executions efficiently (allowReentry=true)', async () => {
@@ -298,7 +307,7 @@ describe('Performance: Workflow Execution at Scale', () => {
       const duration = Date.now() - startTime;
 
       expect(runningExecution).toBeDefined();
-      expect(duration).toBeLessThan(50);
+      expect(duration).toBeLessThan(INDEXED_MS);
     });
   });
 
@@ -330,7 +339,7 @@ describe('Performance: Workflow Execution at Scale', () => {
       const duration = Date.now() - startTime;
 
       expect(executions.count).toBe(500);
-      expect(duration).toBeLessThan(500); // < 500ms for bulk write
+      expect(duration).toBeLessThan(WRITE_MS);
     });
 
     it('should cancel multiple executions efficiently', async () => {
@@ -362,7 +371,7 @@ describe('Performance: Workflow Execution at Scale', () => {
       const duration = Date.now() - startTime;
 
       expect(result.count).toBe(300);
-      expect(duration).toBeLessThan(500);
+      expect(duration).toBeLessThan(WRITE_MS);
     });
   });
 
@@ -397,7 +406,7 @@ describe('Performance: Workflow Execution at Scale', () => {
 
       const duration = Date.now() - startTime;
 
-      expect(duration).toBeLessThan(200);
+      expect(duration).toBeLessThan(READ_MS);
     });
 
     it('should retrieve execution history with steps efficiently', async () => {
@@ -446,7 +455,7 @@ describe('Performance: Workflow Execution at Scale', () => {
       const duration = Date.now() - startTime;
 
       expect(retrieved?.stepExecutions).toHaveLength(20);
-      expect(duration).toBeLessThan(200);
+      expect(duration).toBeLessThan(READ_MS);
     });
   });
 
@@ -477,7 +486,7 @@ describe('Performance: Workflow Execution at Scale', () => {
       const duration = Date.now() - startTime;
 
       expect(count).toBe(5000);
-      expect(duration).toBeLessThan(200);
+      expect(duration).toBeLessThan(READ_MS);
     });
 
     it('should paginate large result sets without OOM', async () => {
@@ -522,7 +531,7 @@ describe('Performance: Workflow Execution at Scale', () => {
       const duration = Date.now() - startTime;
 
       expect(totalFetched).toBeGreaterThanOrEqual(1000); // At least 1000, may include other test data
-      expect(duration).toBeLessThan(2000); // Should complete in reasonable time
+      expect(duration).toBeLessThan(BULK_MS);
     });
   });
 });

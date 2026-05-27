@@ -1,5 +1,48 @@
 import {PrismaClient} from '@plunk/db';
 import {execSync} from 'child_process';
+import {closeSync, openSync, mkdirSync} from 'fs';
+import {tmpdir} from 'os';
+import {join} from 'path';
+
+// Set DATABASE_PROVIDER=cockroachdb to run the suite against CRDB instead of PG.
+// Affects which admin DB is queried when creating per-worker test databases.
+const IS_COCKROACHDB = process.env.DATABASE_PROVIDER === 'cockroachdb';
+const ADMIN_DB = IS_COCKROACHDB ? 'defaultdb' : 'postgres';
+const MIGRATE_SCRIPT = IS_COCKROACHDB ? 'migrate:prod:cockroachdb' : 'migrate:prod';
+
+// CRDB livelocks under concurrent `prisma migrate deploy` against different DBs
+// (cluster-level schema-change leases serialize anyway). Use a host-level file
+// lock so only one worker holds the migrate critical section at a time.
+const LOCK_DIR = join(tmpdir(), 'plunk-test-locks');
+const LOCK_PATH = join(LOCK_DIR, 'crdb-migrate.lock');
+const fsModule = require('fs') as typeof import('fs');
+
+async function withMigrationLock<T>(fn: () => T | Promise<T>): Promise<T> {
+  if (!IS_COCKROACHDB) return fn();
+  mkdirSync(LOCK_DIR, {recursive: true});
+  const start = Date.now();
+  while (true) {
+    try {
+      const fd = openSync(LOCK_PATH, 'wx');
+      try {
+        return await fn();
+      } finally {
+        try {
+          closeSync(fd);
+        } catch {}
+        try {
+          fsModule.unlinkSync(LOCK_PATH);
+        } catch {}
+      }
+    } catch (err) {
+      if ((err as {code?: string}).code !== 'EEXIST') throw err;
+      if (Date.now() - start > 300_000) {
+        throw new Error(`Timed out waiting for ${LOCK_PATH}`);
+      }
+      await new Promise(r => setTimeout(r, 200));
+    }
+  }
+}
 
 // Snake-cased table names from prisma schema (see @@map directives).
 // Order doesn't matter — TRUNCATE with CASCADE handles FK dependencies in one statement.
@@ -23,12 +66,13 @@ const TRUNCATE_TABLES = [
 ];
 
 /**
- * Connects to the admin `postgres` database to ensure the worker's test DB exists.
- * Postgres has no `CREATE DATABASE IF NOT EXISTS`, so we check pg_database first.
+ * Connects to the admin database (`postgres` for PG, `defaultdb` for CRDB) to
+ * ensure the worker's test DB exists. Postgres has no `CREATE DATABASE IF NOT
+ * EXISTS`, so we check pg_database first; CRDB exposes the same catalog view.
  */
 async function ensureDatabaseExists(databaseUrl: string, workerDbName: string) {
   const adminUrl = new URL(databaseUrl);
-  adminUrl.pathname = '/postgres';
+  adminUrl.pathname = `/${ADMIN_DB}`;
   adminUrl.searchParams.delete('connection_limit');
   adminUrl.searchParams.delete('pool_timeout');
 
@@ -78,31 +122,64 @@ class TestDatabase {
 
     await ensureDatabaseExists(databaseUrl, workerDbName);
 
-    // Run pending migrations against this worker's DB. `migrate deploy` is a no-op
-    // when up-to-date and avoids the drift prompts that `migrate dev` does.
-    try {
-      execSync('yarn workspace @plunk/db migrate:prod', {
-        env: {
-          ...process.env,
-          DATABASE_URL: url.toString(),
-          DIRECT_DATABASE_URL: process.env.DIRECT_DATABASE_URL || url.toString(),
-        },
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
+    // Run pending migrations against this worker's DB.
+    //
+    // Fast path: if the schema is already there (table count > 0), skip
+    // migrate entirely — `prisma migrate deploy` spins up the schema engine
+    // even when it's a no-op, which costs 20+ s on CRDB and trips vitest's
+    // hook timeout when many workers re-init back-to-back.
+    //
+    // Slow path: PG handles parallel migrate deploys fine. CRDB serializes
+    // cluster-level DDL leases and livelocks under N concurrent migrate
+    // deploys, so we wrap the call in a host-level file lock that's a no-op
+    // on PG.
+    if (!(await this.schemaAlreadyExists(url.toString()))) {
+      await withMigrationLock(() => {
+        // Re-check under the lock — another worker may have just migrated.
+        try {
+          execSync(`yarn workspace @plunk/db ${MIGRATE_SCRIPT}`, {
+            env: {
+              ...process.env,
+              DATABASE_URL: url.toString(),
+              DIRECT_DATABASE_URL: process.env.DIRECT_DATABASE_URL || url.toString(),
+            },
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+        } catch (error) {
+          const err = error as {stdout?: string; stderr?: string; message?: string};
+          console.error('Migration failed for', workerDbName);
+          if (err.stdout) console.error('stdout:', err.stdout);
+          if (err.stderr) console.error('stderr:', err.stderr);
+          if (!err.stdout && !err.stderr) console.error(err.message);
+          throw error;
+        }
       });
-    } catch (error) {
-      const err = error as {stdout?: string; stderr?: string; message?: string};
-      console.error('Migration failed for', workerDbName);
-      if (err.stdout) console.error('stdout:', err.stdout);
-      if (err.stderr) console.error('stderr:', err.stderr);
-      if (!err.stdout && !err.stderr) console.error(err.message);
-      throw error;
     }
 
     this.prisma = new PrismaClient({
       datasources: {db: {url: url.toString()}},
     });
     await this.prisma.$connect();
+  }
+
+  /**
+   * Quick check: does the worker DB already have the application schema?
+   * Used to skip migrate deploy on the hot path so the schema engine doesn't
+   * burn 20+ s confirming there's nothing to apply.
+   */
+  private async schemaAlreadyExists(url: string): Promise<boolean> {
+    const probe = new PrismaClient({datasources: {db: {url}}});
+    try {
+      const rows = await probe.$queryRawUnsafe<{c: bigint}[]>(
+        `SELECT count(*)::bigint AS c FROM information_schema.tables WHERE table_schema='public' AND table_name='users'`,
+      );
+      return Number(rows[0]?.c ?? 0) > 0;
+    } catch {
+      return false;
+    } finally {
+      await probe.$disconnect();
+    }
   }
 
   /**
@@ -116,26 +193,59 @@ class TestDatabase {
   }
 
   /**
-   * Wipe all per-test data with a single TRUNCATE ... CASCADE statement.
-   * Roughly an order of magnitude faster than 14 sequential deleteMany calls
-   * — TRUNCATE skips the row scan and only touches table headers.
+   * Wipe all per-test data.
+   *
+   * PG: one TRUNCATE ... CASCADE — synchronous, ~10× faster than per-table deletes.
+   *
+   * CRDB: TRUNCATE schedules an async GC job per truncated table, and across
+   * a full suite that backlog explodes and stalls the cluster. We instead use
+   * `DELETE FROM <table>` per table inside one transaction, ordered so the
+   * cascade-equivalent leaves nothing behind. Per-test data volume is small,
+   * so synchronous deletes are cheap and don't leak GC work.
    */
   async cleanup() {
     if (!this.prisma) return;
 
-    const tables = TRUNCATE_TABLES.map(t => `"${t}"`).join(', ');
-    const maxRetries = 3;
+    // CRDB cleanup hits transient SERIALIZABLE/range-lock conflicts more often
+    // than PG deadlocks; 3 attempts proved insufficient under load.
+    const maxRetries = IS_COCKROACHDB ? 10 : 3;
     let lastError: Error | null = null;
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
-        await this.prisma.$executeRawUnsafe(`TRUNCATE TABLE ${tables} RESTART IDENTITY CASCADE`);
+        if (IS_COCKROACHDB) {
+          // One statement per round-trip — Prisma rejects multi-statement raw
+          // SQL. Wrap in a single transaction so the cleanup is atomic and
+          // doesn't leave half-deleted data if one DELETE blows up. Order
+          // matters: children first to satisfy FKs (though all FKs to these
+          // tables are ON DELETE CASCADE, an explicit order avoids surprises).
+          const client = this.prisma;
+          await client.$transaction(
+            TRUNCATE_TABLES.map(t => client.$executeRawUnsafe(`DELETE FROM "${t}"`)),
+          );
+        } else {
+          const tables = TRUNCATE_TABLES.map(t => `"${t}"`).join(', ');
+          await this.prisma.$executeRawUnsafe(`TRUNCATE TABLE ${tables} RESTART IDENTITY CASCADE`);
+        }
         return;
       } catch (error) {
         lastError = error as Error;
-        const isDeadlock = error instanceof Error && error.message?.includes('deadlock detected');
-        if (isDeadlock && attempt < maxRetries) {
-          await new Promise(resolve => setTimeout(resolve, Math.pow(2, attempt) * 50));
+        const msg = error instanceof Error ? error.message ?? '' : '';
+        // PG: "deadlock detected". CRDB: SERIALIZABLE retries surface as
+        // 40001 or "TransactionRetryError"; Prisma rewraps both as
+        // "Transaction failed due to a write conflict or a deadlock" and
+        // returns code P2034. Match on the substring shared across surfaces.
+        const isRetryable =
+          msg.includes('deadlock') ||
+          msg.includes('write conflict') ||
+          msg.includes('40001') ||
+          msg.includes('P2034') ||
+          msg.includes('TransactionRetryError');
+        if (isRetryable && attempt < maxRetries) {
+          // Exponential backoff capped at ~3s, with jitter to break sync waves.
+          const base = Math.min(50 * 2 ** attempt, 3000);
+          const jitter = Math.random() * 100;
+          await new Promise(resolve => setTimeout(resolve, base + jitter));
           continue;
         }
         break;

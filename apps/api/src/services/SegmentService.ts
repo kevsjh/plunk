@@ -9,6 +9,12 @@ import {HttpException} from '../exceptions/index.js';
 import {EventService} from './EventService.js';
 import {NtfyService} from './NtfyService.js';
 
+// Prisma's `cockroachdb` provider rejects `gt`/`gte`/`lt`/`lte` on JSON path
+// filters even though CRDB itself supports the underlying SQL (`data->>'k' > v`).
+// When DATABASE_PROVIDER=cockroachdb we bypass the typed builder and pre-filter
+// matching contact IDs via $queryRaw, then collapse the result into `{id: {in:...}}`.
+const IS_COCKROACHDB = process.env.DATABASE_PROVIDER === 'cockroachdb';
+
 export type {FilterCondition, FilterGroup, SegmentFilter} from '@plunk/types';
 
 /**
@@ -634,6 +640,7 @@ export class SegmentService {
    * Build a single filter condition
    */
   public static async buildFilterCondition(
+    projectId: string,
     filter: SegmentFilter,
     visitedSegments = new Set<string>(),
   ): Promise<Prisma.ContactWhereInput> {
@@ -668,7 +675,7 @@ export class SegmentService {
         // For untracked dynamic segments, evaluate the condition recursively
         const nestedCondition = fromPrismaJson<FilterCondition>(referencedSegment.condition);
         const nextVisited = new Set(visitedSegments).add(segmentId);
-        const nestedWhere = await this.buildConditionClause(nestedCondition, nextVisited);
+        const nestedWhere = await this.buildConditionClause(projectId, nestedCondition, nextVisited);
 
         if (operator === 'memberOfSegment') {
           return nestedWhere;
@@ -699,7 +706,7 @@ export class SegmentService {
     // Handle JSON field paths (e.g., "data.plan")
     if (field.startsWith('data.')) {
       const jsonPath = field.substring(5); // Remove "data." prefix
-      return this.buildJsonFieldCondition(jsonPath, operator, value, unit);
+      return this.buildJsonFieldCondition(projectId, jsonPath, operator, value, unit);
     }
 
     // Handle regular fields
@@ -761,11 +768,12 @@ export class SegmentService {
    * Build Prisma clause from filter condition (recursive)
    */
   public static async buildConditionClause(
+    projectId: string,
     condition: FilterCondition,
     visitedSegments = new Set<string>(),
   ): Promise<Prisma.ContactWhereInput> {
     const groupClauses = await Promise.all(
-      condition.groups.map(group => this.buildGroupClause(group, visitedSegments)),
+      condition.groups.map(group => this.buildGroupClause(projectId, group, visitedSegments)),
     );
 
     if (condition.logic === 'AND') {
@@ -888,7 +896,7 @@ export class SegmentService {
   ): Promise<Prisma.ContactWhereInput> {
     return {
       projectId,
-      ...(await this.buildConditionClause(condition)),
+      ...(await this.buildConditionClause(projectId, condition)),
     };
   }
 
@@ -896,6 +904,7 @@ export class SegmentService {
    * Build Prisma clause from filter group (recursive)
    */
   private static async buildGroupClause(
+    projectId: string,
     group: FilterGroup,
     visitedSegments = new Set<string>(),
   ): Promise<Prisma.ContactWhereInput> {
@@ -904,14 +913,14 @@ export class SegmentService {
     // Add filter conditions from this group
     if (group.filters.length > 0) {
       const filterClauses = await Promise.all(
-        group.filters.map(filter => this.buildFilterCondition(filter, visitedSegments)),
+        group.filters.map(filter => this.buildFilterCondition(projectId, filter, visitedSegments)),
       );
       clauses.push(...filterClauses);
     }
 
     // Add nested condition if present
     if (group.conditions) {
-      clauses.push(await this.buildConditionClause(group.conditions, visitedSegments));
+      clauses.push(await this.buildConditionClause(projectId, group.conditions, visitedSegments));
     }
 
     // All conditions within a group are combined with AND
@@ -927,14 +936,21 @@ export class SegmentService {
   }
 
   /**
-   * Build condition for JSON fields (stored in contact.data)
+   * Build condition for JSON fields (stored in contact.data).
+   *
+   * For PG, returns a typed Prisma JSON-path filter directly. For CRDB, the
+   * comparison ops (gt/gte/lt/lte) are not exposed by Prisma's cockroachdb
+   * provider even though CRDB supports them natively; for those, pre-filter
+   * contact IDs via $queryRaw using `data->>'key'` casts and collapse the
+   * result into `{id: {in:[...]}}` / `{id: {notIn:[...]}}`.
    */
-  private static buildJsonFieldCondition(
+  private static async buildJsonFieldCondition(
+    projectId: string,
     jsonPath: string,
     operator: string,
     value: unknown,
     unit?: 'days' | 'hours' | 'minutes',
-  ): Prisma.ContactWhereInput {
+  ): Promise<Prisma.ContactWhereInput> {
     const path = jsonPath.split('.');
 
     switch (operator) {
@@ -942,6 +958,9 @@ export class SegmentService {
         // For date strings, compare only the date portion (ignore time)
         if (this.isDateString(value)) {
           const {startOfDay, startOfNextDay} = this.getDateRange(String(value));
+          if (IS_COCKROACHDB) {
+            return this.crdbJsonIdsBetween(projectId, jsonPath, startOfDay, startOfNextDay);
+          }
           return {
             AND: [
               {data: {path, gte: startOfDay as Prisma.InputJsonValue}},
@@ -954,6 +973,10 @@ export class SegmentService {
         // For date strings, exclude the entire day (not just exact timestamp)
         if (this.isDateString(value)) {
           const {startOfDay, startOfNextDay} = this.getDateRange(String(value));
+          if (IS_COCKROACHDB) {
+            const inside = await this.crdbJsonIdsBetween(projectId, jsonPath, startOfDay, startOfNextDay);
+            return {NOT: inside};
+          }
           return {
             OR: [
               {data: {path, lt: startOfDay as Prisma.InputJsonValue}},
@@ -967,12 +990,16 @@ export class SegmentService {
       case 'notContains':
         return {NOT: {data: {path, string_contains: String(value)}}};
       case 'greaterThan':
+        if (IS_COCKROACHDB) return this.crdbJsonIdsCompare(projectId, jsonPath, '>', value);
         return {data: {path, gt: value as Prisma.InputJsonValue}};
       case 'lessThan':
+        if (IS_COCKROACHDB) return this.crdbJsonIdsCompare(projectId, jsonPath, '<', value);
         return {data: {path, lt: value as Prisma.InputJsonValue}};
       case 'greaterThanOrEqual':
+        if (IS_COCKROACHDB) return this.crdbJsonIdsCompare(projectId, jsonPath, '>=', value);
         return {data: {path, gte: value as Prisma.InputJsonValue}};
       case 'lessThanOrEqual':
+        if (IS_COCKROACHDB) return this.crdbJsonIdsCompare(projectId, jsonPath, '<=', value);
         return {data: {path, lte: value as Prisma.InputJsonValue}};
       case 'exists':
         // Exists = key present with a non-null JSON value (neither DbNull nor JsonNull)
@@ -998,6 +1025,7 @@ export class SegmentService {
         const since = new Date(now.getTime() - milliseconds);
 
         // Use ISO string for lexicographic comparison in JSON
+        if (IS_COCKROACHDB) return this.crdbJsonIdsCompare(projectId, jsonPath, '>=', since.toISOString());
         return {data: {path, gte: since.toISOString() as Prisma.InputJsonValue}};
       }
       case 'olderThan': {
@@ -1012,11 +1040,78 @@ export class SegmentService {
         const before = new Date(now.getTime() - milliseconds);
 
         // Use ISO string for lexicographic comparison in JSON
+        if (IS_COCKROACHDB) return this.crdbJsonIdsCompare(projectId, jsonPath, '<', before.toISOString());
         return {data: {path, lt: before.toISOString() as Prisma.InputJsonValue}};
       }
       default:
         throw new HttpException(400, `Unsupported operator for JSON field: ${operator}`);
     }
+  }
+
+  /**
+   * CRDB only: resolve a JSON-path comparison to a `{id:{in:[...]}}` clause by
+   * running raw SQL with native JSON operators. Casts the JSON text value to
+   * numeric or timestamptz based on the comparison value's shape, so '10' < '9'
+   * doesn't bite us. Only walks one level of the JSON path — matches the rest
+   * of the segment system's contract that `data.<key>` is a top-level field.
+   */
+  private static async crdbJsonIdsCompare(
+    projectId: string,
+    jsonPath: string,
+    op: '>' | '>=' | '<' | '<=',
+    value: unknown,
+  ): Promise<Prisma.ContactWhereInput> {
+    const key = jsonPath.split('.')[0];
+    if (!key) throw new HttpException(400, `Invalid JSON path: ${jsonPath}`);
+
+    let rows: {id: string}[];
+    if (typeof value === 'number') {
+      rows = await prisma.$queryRaw<{id: string}[]>(
+        Prisma.sql`SELECT id FROM contacts
+          WHERE "projectId" = ${projectId}
+            AND data ? ${key}
+            AND (data->>${key})::numeric ${Prisma.raw(op)} ${value}::numeric`,
+      );
+    } else if (this.isDateString(value)) {
+      rows = await prisma.$queryRaw<{id: string}[]>(
+        Prisma.sql`SELECT id FROM contacts
+          WHERE "projectId" = ${projectId}
+            AND data ? ${key}
+            AND (data->>${key})::timestamptz ${Prisma.raw(op)} ${String(value)}::timestamptz`,
+      );
+    } else {
+      // Lexicographic string comparison
+      rows = await prisma.$queryRaw<{id: string}[]>(
+        Prisma.sql`SELECT id FROM contacts
+          WHERE "projectId" = ${projectId}
+            AND data ? ${key}
+            AND data->>${key} ${Prisma.raw(op)} ${String(value)}`,
+      );
+    }
+    return {id: {in: rows.map(r => r.id)}};
+  }
+
+  /**
+   * CRDB only: resolve a half-open interval `[lo, hi)` JSON comparison (used by
+   * date-equals/date-notEquals branches) to a `{id:{in:[...]}}` clause.
+   */
+  private static async crdbJsonIdsBetween(
+    projectId: string,
+    jsonPath: string,
+    loIso: string,
+    hiIso: string,
+  ): Promise<Prisma.ContactWhereInput> {
+    const key = jsonPath.split('.')[0];
+    if (!key) throw new HttpException(400, `Invalid JSON path: ${jsonPath}`);
+
+    const rows = await prisma.$queryRaw<{id: string}[]>(
+      Prisma.sql`SELECT id FROM contacts
+        WHERE "projectId" = ${projectId}
+          AND data ? ${key}
+          AND (data->>${key})::timestamptz >= ${loIso}::timestamptz
+          AND (data->>${key})::timestamptz <  ${hiIso}::timestamptz`,
+    );
+    return {id: {in: rows.map(r => r.id)}};
   }
 
   /**

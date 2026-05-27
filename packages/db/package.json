@@ -8,6 +8,10 @@
     "db:generate": "prisma generate",
     "migrate:dev": "prisma migrate dev",
     "migrate:prod": "prisma migrate deploy",
+    "db:sync:cockroachdb": "tsx scripts/sync-cockroach-schema.ts",
+    "db:generate:cockroachdb": "yarn db:sync:cockroachdb && prisma generate --schema=prisma/cockroachdb/schema.prisma",
+    "migrate:dev:cockroachdb": "yarn db:sync:cockroachdb && prisma migrate dev --schema=prisma/cockroachdb/schema.prisma",
+    "migrate:prod:cockroachdb": "prisma migrate deploy --schema=prisma/cockroachdb/schema.prisma",
     "clean": "rimraf node_modules .turbo dist",
     "build": "tsc && prisma generate"
   },
@@ -18,6 +22,7 @@
   "devDependencies": {
     "@types/node": "^24.10.0",
     "ts-node": "^10.9.2",
+    "tsx": "^4.20.6",
     "typescript": "^5.7.2"
   }
 }

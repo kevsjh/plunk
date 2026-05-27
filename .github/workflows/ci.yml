@@ -205,5 +205,8 @@ jobs:
       - name: Run linter
         run: yarn lint
 
+      - name: Check CockroachDB schema is in sync with canonical PG schema
+        run: yarn workspace @plunk/db db:sync:cockroachdb --check
+
       - name: Type check
         run: yarn build --filter="api" --filter="web" --filter="landing" --filter="wiki" || true

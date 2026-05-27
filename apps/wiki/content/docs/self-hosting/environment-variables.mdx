@@ -9,11 +9,26 @@ description: Configuration reference
 | -------------- | -------- | ---------------------------------------------------------------------------- | ------------------------------------------------- |
 | `JWT_SECRET`          | Yes      | Secret key used to sign JWT tokens. Generate with `openssl rand -base64 32`. | `s3cr3t...`                                       |
 | `DB_PASSWORD`         | Yes      | PostgreSQL database password. Used by the Docker Compose setup.              | `changeme123`                                     |
-| `DATABASE_URL`        | Yes      | Full PostgreSQL connection string used by the application at runtime (typically through PgBouncer). Auto-configured in Docker. | `postgresql://plunk:password@postgres:5432/plunk` |
-| `DIRECT_DATABASE_URL` | Yes      | Direct PostgreSQL connection string used by Prisma migrations. Must bypass any connection pooler. Auto-configured in Docker.   | `postgresql://plunk:password@postgres:5432/plunk` |
+| `DATABASE_URL`        | Yes      | Full PostgreSQL connection string used by the application at runtime (typically through PgBouncer). Auto-configured in Docker. CockroachDB is also supported — see [Database backend](#database-backend). | `postgresql://plunk:password@postgres:5432/plunk` |
+| `DIRECT_DATABASE_URL` | Yes (PG) | Direct PostgreSQL connection string used by Prisma migrations. Must bypass any connection pooler. Auto-configured in Docker. Not used when running on CockroachDB. | `postgresql://plunk:password@postgres:5432/plunk` |
 | `REDIS_URL`           | Yes      | Redis connection string.                                                     | `redis://redis:6379`                              |
 | `NODE_ENV`            | No       | Application environment. Set to `production` for production deployments.     | `production`                                      |
 | `PORT`                | No       | Port the API server listens on.                                              | `8080` (default)                                  |
+
+### Database backend
+
+PostgreSQL is the default and recommended backend. CockroachDB is supported as an alternative when you need geo-distribution or built-in horizontal scaling.
+
+To run on CockroachDB:
+
+1. Point `DATABASE_URL` at your CRDB cluster (CRDB speaks the Postgres wire protocol, so the URL still starts with `postgresql://`):
+   ```
+   DATABASE_URL=postgresql://root@crdb-host:26257/plunk?sslmode=disable
+   ```
+2. Omit `DIRECT_DATABASE_URL` — CRDB does not use PgBouncer.
+3. Bootstrap the schema with `yarn workspace @plunk/db migrate:prod:cockroachdb` (use `migrate:dev:cockroachdb --name init` the first time, then commit the generated migration).
+
+The canonical Prisma schema lives at `packages/db/prisma/schema.prisma` (PostgreSQL). The CockroachDB variant `packages/db/prisma/schema.cockroachdb.prisma` is generated from it via `yarn workspace @plunk/db db:sync:cockroachdb` — do not edit it by hand.
 
 ## URLs & Domains
 
