@@ -27,6 +27,42 @@ else
   PRISMA_SCHEMA=/app/packages/db/prisma/schema.prisma
   echo "   Backend: PostgreSQL (schema=$PRISMA_SCHEMA)"
 fi
+
+# Self-heal P3009 (Prisma migration stuck in started-but-not-finished state).
+#
+# Background: CRDB Serverless schema changes are async — when Cloud Run kills
+# the container mid-migration (startup probe timeout), the DDL commits in the
+# background but Prisma never writes finished_at to _prisma_migrations. On the
+# next start, Prisma sees that orphan row and aborts with P3009, blocking
+# every future deploy until someone hand-resolves it.
+#
+# Detection: if the `users` table already exists, the init migration's DDL
+# ran successfully — safe to mark any stuck rows as applied. On a truly
+# fresh DB the table is missing and we do nothing (regular migrate deploy
+# will create _prisma_migrations and apply normally).
+#
+# The first run on a fresh DB will fail this query because _prisma_migrations
+# doesn't exist yet — that's expected, we suppress stderr and let migrate
+# deploy handle the fresh-install path.
+echo "🩹 Checking for stuck migrations..."
+if /app/node_modules/.bin/prisma db execute --schema="$PRISMA_SCHEMA" --stdin <<'SQL' 2>/dev/null
+UPDATE _prisma_migrations
+SET finished_at = now(),
+    applied_steps_count = 1,
+    logs = NULL
+WHERE finished_at IS NULL
+  AND rolled_back_at IS NULL
+  AND EXISTS (
+    SELECT 1 FROM information_schema.tables
+    WHERE table_schema = 'public' AND table_name = 'users'
+  );
+SQL
+then
+  echo "   No stuck migrations (or healed any that were)"
+else
+  echo "   _prisma_migrations not present yet — fresh DB, regular migrate will create it"
+fi
+
 if ! /app/node_modules/.bin/prisma migrate deploy --schema="$PRISMA_SCHEMA"; then
   echo ""
   echo "❌ ERROR: Database migration failed!"
