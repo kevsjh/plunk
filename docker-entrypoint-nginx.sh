@@ -17,8 +17,17 @@ fi
 # Run database migrations
 echo "🗄️  Running database migrations..."
 # Call Prisma binary directly for fastest startup (avoids Yarn workspace resolution and npx overhead)
-# The Prisma client and schema are already available from the build
-if ! /app/node_modules/.bin/prisma migrate deploy --schema=/app/packages/db/prisma/schema.prisma; then
+# The Prisma client and both schemas are baked into the image at build time.
+# Pick the right schema based on the backend selected at deploy time —
+# CRDB rejects the PG migrations' GIN ... jsonb_ops opclass.
+if [ "$DATABASE_PROVIDER" = "cockroachdb" ]; then
+  PRISMA_SCHEMA=/app/packages/db/prisma/cockroachdb/schema.prisma
+  echo "   Backend: CockroachDB (schema=$PRISMA_SCHEMA)"
+else
+  PRISMA_SCHEMA=/app/packages/db/prisma/schema.prisma
+  echo "   Backend: PostgreSQL (schema=$PRISMA_SCHEMA)"
+fi
+if ! /app/node_modules/.bin/prisma migrate deploy --schema="$PRISMA_SCHEMA"; then
   echo ""
   echo "❌ ERROR: Database migration failed!"
   echo "   The container cannot start with failed migrations."
