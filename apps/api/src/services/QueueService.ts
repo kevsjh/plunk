@@ -30,13 +30,20 @@ const redisConnection: RedisOptions = {
   ...parseRedisUrl(REDIS_URL),
 };
 
-function parseRedisUrl(url: string): {host: string; port: number; password?: string; db?: number} {
+function parseRedisUrl(
+  url: string,
+): {host: string; port: number; password?: string; username?: string; db?: number; tls?: {servername: string}} {
   const urlObj = new URL(url);
+  // `rediss://` triggers TLS in ioredis; the manual parse needs to opt in
+  // explicitly and pass SNI so providers like Upstash accept the handshake.
+  const isTls = urlObj.protocol === 'rediss:';
   return {
     host: urlObj.hostname,
     port: parseInt(urlObj.port || '6379', 10),
+    username: urlObj.username || undefined,
     password: urlObj.password || undefined,
     db: parseInt(urlObj.pathname.slice(1) || '0', 10),
+    ...(isTls ? {tls: {servername: urlObj.hostname}} : {}),
   };
 }
 
